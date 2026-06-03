@@ -1,0 +1,6 @@
+name: neuroplastic
+version: 0.1.0
+description: "Neuroplastic memory — local SQLite staging for future LoRA/adapter fine-tuning (experiment)"
+pip_dependencies: []
+hooks:
+  - prefetch

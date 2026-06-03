@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtualenvs
+.venv/
+venv/
+
+# Local Hermes/runtime data
+*.db
+*.sqlite
+*.sqlite3
+neuroplastic/datasets/
+.env
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
