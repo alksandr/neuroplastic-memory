@@ -18,8 +18,17 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List
 
-from agent.memory_provider import MemoryProvider
-from hermes_constants import get_hermes_home
+try:  # Hermes Agent integration path
+    from agent.memory_provider import MemoryProvider
+except ImportError:  # Standalone import path for tests/docs outside Hermes
+    class MemoryProvider:  # type: ignore[no-redef]
+        pass
+
+try:
+    from hermes_constants import get_hermes_home
+except ImportError:
+    def get_hermes_home() -> Path:  # type: ignore[no-redef]
+        return Path.home() / ".hermes"
 
 logger = logging.getLogger(__name__)
 

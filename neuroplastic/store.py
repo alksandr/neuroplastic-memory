@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS retrieval_documents (
     source_id   TEXT    NOT NULL,
     text        TEXT    NOT NULL,
     metadata    TEXT    NOT NULL DEFAULT '{}',
+    semantic_vector TEXT NOT NULL DEFAULT '{}',
     created_at  TEXT    NOT NULL,
     updated_at  TEXT    NOT NULL,
     deleted_at  TEXT,
@@ -89,6 +90,37 @@ _STOPWORDS = {
     "has", "have", "i", "if", "in", "is", "it", "me", "must", "my", "of", "on", "only",
     "or", "should", "so", "the", "this", "to", "up", "was", "what", "when", "where",
     "with", "you", "your", "actually", "current", "test", "who",
+}
+
+# Tiny local semantic vocabulary.  This is intentionally deterministic and
+# dependency-free: it is not a substitute for a production embedding model, but
+# it gives the sidecar paraphrase recall today and provides a stable seam for
+# swapping in sqlite-vec / FAISS / model embeddings later.
+_SEMANTIC_ALIASES = {
+    "celiac": "gluten_safety",
+    "coeliac": "gluten_safety",
+    "gluten": "gluten_safety",
+    "gluten-free": "gluten_safety",
+    "cross-contact": "contamination_risk",
+    "cross-contamination": "contamination_risk",
+    "contamination": "contamination_risk",
+    "contaminate": "contamination_risk",
+    "restaurant": "dining",
+    "restaurants": "dining",
+    "eat": "dining",
+    "dining": "dining",
+    "validate": "server_validation",
+    "validates": "server_validation",
+    "validation": "server_validation",
+    "server-side": "server_validation",
+    "server": "server_validation",
+    "remote": "roblox_remote",
+    "remotes": "roblox_remote",
+    "roblox": "roblox_remote",
+    "deploy": "deployment",
+    "deployment": "deployment",
+    "vercel": "deployment",
+    "railway": "deployment",
 }
 
 
@@ -124,6 +156,41 @@ def _tokens(text: str) -> set[str]:
             if (len(part) > 1 or part.isdigit()) and part.lower() not in _STOPWORDS:
                 split_tokens.add(part.lower())
     return base | split_tokens
+
+
+def _semantic_terms(text: str) -> List[str]:
+    """Map tokens into a small dependency-free semantic concept space."""
+    terms: List[str] = []
+    for token in _tokens(text):
+        terms.append(_SEMANTIC_ALIASES.get(token, token))
+    return terms
+
+
+def _semantic_vector(text: str) -> Dict[str, float]:
+    vector: Dict[str, float] = {}
+    for term in _semantic_terms(text):
+        vector[term] = vector.get(term, 0.0) + 1.0
+    norm = math.sqrt(sum(v * v for v in vector.values()))
+    if norm > 0:
+        vector = {k: v / norm for k, v in vector.items()}
+    return vector
+
+
+def _cosine_dict(a: Dict[str, float], b: Dict[str, float]) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    return sum(v * b.get(k, 0.0) for k, v in a.items())
+
+
+def _semantic_retrieval_score(query: str, text_or_vector: Any) -> float:
+    query_vector = _semantic_vector(query)
+    if isinstance(text_or_vector, dict):
+        doc_vector = {str(k): float(v) for k, v in text_or_vector.items()}
+    else:
+        doc_vector = _semantic_vector(str(text_or_vector or ""))
+    return _cosine_dict(query_vector, doc_vector)
 
 
 def _retrieval_score(query: str, text: str, metadata: Optional[Dict[str, Any]] = None) -> float:
@@ -322,7 +389,27 @@ def _hybrid_retrieval_score(
 
 def _contains_tombstone(text: str, tombstones: List[str]) -> bool:
     lower = text.lower()
-    return any(term and term.lower() in lower for term in tombstones)
+    if any(term and term.lower() in lower for term in tombstones):
+        return True
+    # Semantic tombstones: forgetting "gluten free" should suppress memories
+    # containing aliases like "celiac" even when the exact term is absent.
+    return any(term and _semantic_retrieval_score(term, text) >= 0.25 for term in tombstones)
+
+
+def _parse_iso(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except Exception:
+        return datetime.now(timezone.utc)
+
+
+def _salience_multiplier(metadata: Dict[str, Any], created_at: str) -> float:
+    salience = float(metadata.get("salience", 0.5))
+    salience = max(0.0, min(1.0, salience))
+    age_days = max(0.0, (datetime.now(timezone.utc) - _parse_iso(created_at)).total_seconds() / 86400.0)
+    # Gentle forgetting curve: old memories fade unless reinforced by salience.
+    decay = math.exp(-age_days / 180.0)
+    return (0.75 + salience) * decay
 
 
 class NeuroplasticStore:
@@ -338,7 +425,20 @@ class NeuroplasticStore:
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_DDL)
+        self._ensure_schema()
         self._conn.commit()
+
+    def _ensure_schema(self) -> None:
+        """Apply lightweight additive migrations for existing SQLite DBs."""
+        assert self._conn is not None
+        cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(retrieval_documents)").fetchall()
+        }
+        if "semantic_vector" not in cols:
+            self._conn.execute(
+                "ALTER TABLE retrieval_documents ADD COLUMN semantic_vector TEXT NOT NULL DEFAULT '{}'"
+            )
 
     def close(self) -> None:
         if self._conn:
@@ -489,15 +589,25 @@ class NeuroplasticStore:
         self._conn.execute(
             """
             INSERT INTO retrieval_documents
-                (namespace, source_type, source_id, text, metadata, created_at, updated_at, deleted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                (namespace, source_type, source_id, text, metadata, semantic_vector, created_at, updated_at, deleted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
             ON CONFLICT(namespace, source_type, source_id) DO UPDATE SET
                 text=excluded.text,
                 metadata=excluded.metadata,
+                semantic_vector=excluded.semantic_vector,
                 updated_at=excluded.updated_at,
                 deleted_at=NULL
             """,
-            (namespace, source_type, source_id, text, json.dumps(metadata or {}), now, now),
+            (
+                namespace,
+                source_type,
+                source_id,
+                text,
+                json.dumps(metadata or {}),
+                json.dumps(_semantic_vector(text)),
+                now,
+                now,
+            ),
         )
         self._conn.commit()
         # Invalidate cached IDF for this namespace since doc content changed
@@ -581,17 +691,53 @@ class NeuroplasticStore:
         for row in rows:
             item = _row_to_dict(row)
             text = str(item.get("text") or "")
-            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            metadata: Dict[str, Any]
+            raw_metadata = item.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
             if _contains_tombstone(text, tombstones):
                 continue
-            score = _hybrid_retrieval_score(query, text, idf, metadata)
-            if score <= 0:
+            lexical = _hybrid_retrieval_score(query, text, idf, metadata)
+            vector = item.get("semantic_vector") if isinstance(item.get("semantic_vector"), dict) else {}
+            semantic = _semantic_retrieval_score(query, vector or text)
+            base_score = lexical + (0.75 * semantic)
+            if base_score <= 0:
                 continue
+            salience_multiplier = _salience_multiplier(metadata, str(item.get("created_at") or _now()))
+            score = base_score * salience_multiplier
             item["score"] = score
+            item["score_components"] = {
+                "lexical": lexical,
+                "semantic": semantic,
+                "base": base_score,
+                "salience_multiplier": salience_multiplier,
+            }
             hits.append(item)
         # Sort by score desc, then by id desc to break ties
         hits.sort(key=lambda h: (-float(h["score"]), -int(h["id"])))
-        return hits[:limit]
+        selected = hits[:limit]
+        self._reinforce_hits(selected)
+        return selected
+
+    def _reinforce_hits(self, hits: List[Dict[str, Any]]) -> None:
+        """Update salience/access metadata for returned documents."""
+        if not hits:
+            return
+        assert self._conn is not None
+        now = _now()
+        for hit in hits:
+            metadata = dict(hit.get("metadata") or {})
+            access_count = int(metadata.get("access_count", 0)) + 1
+            old_salience = max(0.0, min(1.0, float(metadata.get("salience", 0.5))))
+            # Small saturating reinforcement: repeated retrieval strengthens but
+            # cannot exceed 1.0.
+            metadata["access_count"] = access_count
+            metadata["last_accessed_at"] = now
+            metadata["salience"] = min(1.0, old_salience + 0.05 * (1.0 - old_salience))
+            self._conn.execute(
+                "UPDATE retrieval_documents SET metadata=?, updated_at=? WHERE id=?",
+                (json.dumps(metadata), now, int(hit["id"])),
+            )
+        self._conn.commit()
 
     # ── Adapters ─────────────────────────────────────────────────────────────
 
@@ -645,7 +791,7 @@ class NeuroplasticStore:
 
 def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     d = dict(row)
-    for key in ("metadata", "source_episode_ids"):
+    for key in ("metadata", "source_episode_ids", "semantic_vector"):
         if key in d and isinstance(d[key], str):
             try:
                 d[key] = json.loads(d[key])
