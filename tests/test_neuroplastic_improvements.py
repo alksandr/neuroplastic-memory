@@ -79,6 +79,42 @@ def test_retrieval_reinforces_access_count_and_salience(store):
     assert second["metadata"]["salience"] > first["metadata"]["salience"]
 
 
+def test_reinforcement_cooldown_prevents_same_session_runaway(tmp_path):
+    from neuroplastic.store import NeuroplasticScoringConfig, NeuroplasticStore
+
+    tuned = NeuroplasticScoringConfig(reinforcement_cooldown_seconds=3600)
+    s = NeuroplasticStore(tmp_path / "memory.db", config=tuned)
+    s.open()
+    try:
+        s.index_retrieval_document(
+            "default", "episode", "cooldown", "Roblox remotes must validate server-side.",
+            metadata={"salience": 0.2},
+        )
+        first = s.search_retrieval("roblox server validation", limit=1)[0]
+        second = s.search_retrieval("roblox server validation", limit=1)[0]
+
+        assert first["metadata"].get("access_count", 0) == 0
+        assert second["metadata"]["access_count"] == 1
+        assert second["metadata"]["salience"] > first["metadata"]["salience"]
+        third = s.search_retrieval("roblox server validation", limit=1)[0]
+        assert third["metadata"]["access_count"] == 1
+        assert third["metadata"]["salience"] == second["metadata"]["salience"]
+    finally:
+        s.close()
+
+
+def test_scoring_config_exposes_reviewed_magic_numbers():
+    from neuroplastic.store import NeuroplasticScoringConfig
+
+    cfg = NeuroplasticScoringConfig()
+
+    assert cfg.semantic_weight == 0.75
+    assert cfg.salience_base == 0.75
+    assert cfg.decay_half_life_days == 180.0
+    assert cfg.tombstone_semantic_threshold == 0.25
+    assert cfg.reinforcement_bump == 0.05
+
+
 def test_tombstone_suppresses_semantic_paraphrase_too(store):
     store.index_retrieval_document(
         "default", "episode", "secret-diet", "Private canary: user has celiac disease.",
@@ -91,15 +127,19 @@ def test_tombstone_suppresses_semantic_paraphrase_too(store):
     assert not any(h["source_id"] == "secret-diet" for h in hits)
 
 
-def test_provider_import_does_not_require_hermes_agent_on_pythonpath():
-    """The package should import without Hermes Agent internals installed.
-
-    Integration still needs Hermes at runtime, but standalone tests/docs should
-    not require agent.memory_provider just to import the package.
-    """
-    code = "import neuroplastic; print(neuroplastic.NeuroplasticMemoryProvider().name)"
+def test_provider_import_degraded_fallback_logs_warning():
+    code = """
+import builtins
+_real_import = builtins.__import__
+def blocked_import(name, *args, **kwargs):
+    if name == 'agent.memory_provider' or name == 'hermes_constants':
+        raise ImportError(f'blocked {name}')
+    return _real_import(name, *args, **kwargs)
+builtins.__import__ = blocked_import
+import neuroplastic
+"""
     proc = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-W", "default", "-c", code],
         cwd=str(_REPO_ROOT),
         env={"PYTHONPATH": str(_REPO_ROOT)},
         text=True,
@@ -108,4 +148,4 @@ def test_provider_import_does_not_require_hermes_agent_on_pythonpath():
     )
 
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "neuroplastic"
+    assert "standalone fallback" in proc.stderr.lower()

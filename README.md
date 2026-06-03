@@ -12,7 +12,7 @@ This is not yet a full brain-like consolidation system. The current implementati
 - human-in-the-loop training candidate lifecycle: `staged → approved → rejected → trained`
 - JSONL export for later offline adapter/LoRA training
 - local retrieval over stored episodes/candidates
-- a dependency-free semantic concept vector sidecar for basic paraphrase recall
+- a dependency-free **toy** semantic concept-vector sidecar for basic, explicitly hardcoded paraphrase demos
 - salience-aware ranking with gentle time decay and reinforcement on re-access
 - tombstones that suppress exact-term and semantic-alias retrieval matches
 
@@ -29,8 +29,19 @@ The name "neuroplastic" is aspirational. The code now has the first plasticity p
 Retrieval combines three local signals:
 
 1. **Lexical ranking** — token overlap with IDF weighting and document-length normalization.
-2. **Semantic sidecar** — deterministic concept vectors for known aliases such as `celiac ↔ gluten-free` and `cross-contact ↔ contamination`. This gives basic paraphrase recall without adding a cloud dependency.
-3. **Plasticity multiplier** — salience boosts ranking, old memories decay gently, and returned hits are reinforced by incrementing `access_count`, `last_accessed_at`, and salience.
+2. **Semantic sidecar** — a deterministic, hand-written alias table maps a tiny vocabulary to concept IDs such as `celiac ↔ gluten-free` and `cross-contact ↔ contamination`. This is a fake embedding model and is deliberately treated as throwaway scaffolding: it validates the vector/scoring seam, not general semantic recall. Do not grow this dictionary into a product feature; replace it with a real local embedding/vector backend.
+3. **Plasticity multiplier** — salience boosts ranking, old memories decay gently, and returned hits are reinforced by incrementing `access_count`, `last_accessed_at`, and salience. A configurable reinforcement cooldown can prevent same-session rich-get-richer loops.
+
+The retrieval/plasticity constants live in `NeuroplasticScoringConfig` so they can be tuned or swept in benchmarks instead of being buried as magic numbers:
+
+| field | default | meaning |
+|---|---:|---|
+| `semantic_weight` | `0.75` | contribution of semantic score to base score |
+| `salience_base` | `0.75` | floor added to salience before multiplying score |
+| `decay_half_life_days` | `180.0` | time-decay denominator for older memories |
+| `tombstone_semantic_threshold` | `0.25` | alias/vector similarity cutoff for semantic tombstones |
+| `reinforcement_bump` | `0.05` | saturating salience increase after retrieval |
+| `reinforcement_cooldown_seconds` | `0` | minimum time between salience bumps for the same document; `0` preserves aggressive reinforcement for experiments |
 
 This is intentionally small and inspectable. The semantic sidecar is a seam for a real vector backend later (`sqlite-vec`, FAISS, Chroma, etc.).
 

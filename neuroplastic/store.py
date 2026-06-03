@@ -14,6 +14,7 @@ import json
 import math
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,23 @@ from typing import Any, Dict, List, Optional
 
 _VALID_CANDIDATE_STATUSES = {"staged", "approved", "rejected", "trained"}
 _VALID_ADAPTER_STATUSES = {"registered", "active", "retired"}
+
+
+@dataclass(frozen=True)
+class NeuroplasticScoringConfig:
+    """Tunable retrieval/plasticity knobs.
+
+    Defaults are intentionally conservative guesses, not empirically tuned
+    constants. Keep them centralized so benchmark runs can sweep values without
+    editing retrieval code.
+    """
+
+    semantic_weight: float = 0.75
+    salience_base: float = 0.75
+    decay_half_life_days: float = 180.0
+    tombstone_semantic_threshold: float = 0.25
+    reinforcement_bump: float = 0.05
+    reinforcement_cooldown_seconds: int = 0
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS episodes (
@@ -387,13 +405,16 @@ def _hybrid_retrieval_score(
     return idf_weighted_score * length_penalty
 
 
-def _contains_tombstone(text: str, tombstones: List[str]) -> bool:
+def _contains_tombstone(text: str, tombstones: List[str], config: NeuroplasticScoringConfig) -> bool:
     lower = text.lower()
     if any(term and term.lower() in lower for term in tombstones):
         return True
     # Semantic tombstones: forgetting "gluten free" should suppress memories
     # containing aliases like "celiac" even when the exact term is absent.
-    return any(term and _semantic_retrieval_score(term, text) >= 0.25 for term in tombstones)
+    return any(
+        term and _semantic_retrieval_score(term, text) >= config.tombstone_semantic_threshold
+        for term in tombstones
+    )
 
 
 def _parse_iso(value: str) -> datetime:
@@ -403,22 +424,23 @@ def _parse_iso(value: str) -> datetime:
         return datetime.now(timezone.utc)
 
 
-def _salience_multiplier(metadata: Dict[str, Any], created_at: str) -> float:
+def _salience_multiplier(metadata: Dict[str, Any], created_at: str, config: NeuroplasticScoringConfig) -> float:
     salience = float(metadata.get("salience", 0.5))
     salience = max(0.0, min(1.0, salience))
     age_days = max(0.0, (datetime.now(timezone.utc) - _parse_iso(created_at)).total_seconds() / 86400.0)
     # Gentle forgetting curve: old memories fade unless reinforced by salience.
-    decay = math.exp(-age_days / 180.0)
-    return (0.75 + salience) * decay
+    decay = math.exp(-age_days / max(config.decay_half_life_days, 1.0))
+    return (config.salience_base + salience) * decay
 
 
 class NeuroplasticStore:
     """SQLite store for neuroplastic memory experiment."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, config: Optional[NeuroplasticScoringConfig] = None) -> None:
         self._db_path = db_path
         self._conn: Optional[sqlite3.Connection] = None
         self._idf_cache: dict[str, tuple[dict[str, float], int]] = {}
+        self._config = config or NeuroplasticScoringConfig()
 
     def open(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -694,15 +716,15 @@ class NeuroplasticStore:
             metadata: Dict[str, Any]
             raw_metadata = item.get("metadata")
             metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
-            if _contains_tombstone(text, tombstones):
+            if _contains_tombstone(text, tombstones, self._config):
                 continue
             lexical = _hybrid_retrieval_score(query, text, idf, metadata)
             vector = item.get("semantic_vector") if isinstance(item.get("semantic_vector"), dict) else {}
             semantic = _semantic_retrieval_score(query, vector or text)
-            base_score = lexical + (0.75 * semantic)
+            base_score = lexical + (self._config.semantic_weight * semantic)
             if base_score <= 0:
                 continue
-            salience_multiplier = _salience_multiplier(metadata, str(item.get("created_at") or _now()))
+            salience_multiplier = _salience_multiplier(metadata, str(item.get("created_at") or _now()), self._config)
             score = base_score * salience_multiplier
             item["score"] = score
             item["score_components"] = {
@@ -728,11 +750,20 @@ class NeuroplasticStore:
             metadata = dict(hit.get("metadata") or {})
             access_count = int(metadata.get("access_count", 0)) + 1
             old_salience = max(0.0, min(1.0, float(metadata.get("salience", 0.5))))
+            last_accessed = metadata.get("last_accessed_at")
+            cooldown = max(0, int(self._config.reinforcement_cooldown_seconds))
+            if cooldown and last_accessed:
+                seconds_since_access = (datetime.now(timezone.utc) - _parse_iso(str(last_accessed))).total_seconds()
+                if seconds_since_access < cooldown:
+                    continue
             # Small saturating reinforcement: repeated retrieval strengthens but
             # cannot exceed 1.0.
             metadata["access_count"] = access_count
             metadata["last_accessed_at"] = now
-            metadata["salience"] = min(1.0, old_salience + 0.05 * (1.0 - old_salience))
+            metadata["salience"] = min(
+                1.0,
+                old_salience + self._config.reinforcement_bump * (1.0 - old_salience),
+            )
             self._conn.execute(
                 "UPDATE retrieval_documents SET metadata=?, updated_at=? WHERE id=?",
                 (json.dumps(metadata), now, int(hit["id"])),

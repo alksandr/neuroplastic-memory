@@ -15,18 +15,29 @@ from __future__ import annotations
 
 import json
 import logging
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List
 
 try:  # Hermes Agent integration path
     from agent.memory_provider import MemoryProvider
-except ImportError:  # Standalone import path for tests/docs outside Hermes
+except ImportError as exc:  # Standalone import path for tests/docs outside Hermes
+    warnings.warn(
+        f"neuroplastic: using standalone fallback for Hermes MemoryProvider ({exc})",
+        RuntimeWarning,
+        stacklevel=2,
+    )
     class MemoryProvider:  # type: ignore[no-redef]
         pass
 
 try:
     from hermes_constants import get_hermes_home
-except ImportError:
+except ImportError as exc:
+    warnings.warn(
+        f"neuroplastic: using standalone fallback for Hermes home resolution ({exc})",
+        RuntimeWarning,
+        stacklevel=2,
+    )
     def get_hermes_home() -> Path:  # type: ignore[no-redef]
         return Path.home() / ".hermes"
 
